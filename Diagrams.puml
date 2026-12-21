@@ -1,0 +1,159 @@
+@startuml Load Balancer Platform - Components
+left to right direction
+skinparam componentStyle uml2
+
+actor "Platform User" as User
+actor "HTTP Client" as Client
+
+component "Web Interface" as Web
+component "Manager API\n(Control Plane)" as Manager
+database "Persistent Store" as DB
+component "Monitoring" as Monitor
+component "Container Orchestration Platform" as Orchestrator
+component "External Ingress" as Ingress
+component "Runtime Service" as Service
+component "Load Balancer Instance(s)\n(Data Plane)" as LB
+component "Backend Server(s)\n(external targets)" as Backend
+
+User --> Web : manages configuration
+Web --> Manager : versioned control API
+Manager --> DB : desired config,\nobserved state
+Manager --> Orchestrator : create / update /\ndelete workloads
+Orchestrator --> Service : provisions
+Orchestrator --> Ingress : provisions external route
+Orchestrator --> LB : deploys and\nreconciles instances
+Client --> Ingress : external HTTP traffic
+Ingress --> Service : routes to load balancer
+Service --> LB : forwards traffic
+LB --> Backend : HTTP proxy request /\nhealth probe
+Backend --> LB : HTTP response
+LB --> Service : proxied response
+Service --> Ingress : proxied response
+Ingress --> Client : proxied response
+Monitor --> LB : direct /healthz,\n/readyz, and backend status
+Monitor --> Manager : health reports
+
+note right of LB
+Round-robin selection is local
+to each instance in the MVP.
+end note
+@enduml
+
+@startuml Load Balancer Platform - Control Plane
+actor User
+boundary "Web Interface" as Web
+control "Manager API" as Manager
+database "Persistent Store" as DB
+participant "Container Orchestration Platform" as Orchestrator
+participant "Runtime Controller" as Controller
+participant "External Ingress" as Ingress
+participant "Load Balancer Instance(s)" as LB
+
+User -> Web : Submit create, update, or delete
+Web -> Manager : API request
+Manager -> Manager : Authenticate, authorize,\nvalidate configuration
+
+alt Invalid request
+    Manager --> Web : Validation error
+    Web --> User : Show field errors
+else Create or update
+    Manager -> DB : Save desired configuration
+    Manager -> Orchestrator : Ensure workload, service,\nand ingress route
+    Orchestrator -> Controller : Reconcile desired resources
+    Controller -> LB : Create or update instances
+    Controller -> Ingress : Create or update route
+    LB --> Controller : Readiness result
+    Ingress --> Controller : Route readiness
+    Controller --> Orchestrator : Workload and ingress status
+    Orchestrator --> Manager : Observed resource status
+    Manager -> DB : Save observed state
+    Manager --> Web : Accepted / current status
+    Web --> User : Show progress and endpoint
+else Delete
+    Manager -> DB : Mark resource deleting
+    Manager -> Orchestrator : Delete ingress, service,\nand workload
+    Orchestrator -> Controller : Reconcile deletion
+    Controller -> Ingress : Remove route
+    Controller -> LB : Terminate instances gracefully
+    Controller --> Orchestrator : Resources removed
+    Orchestrator --> Manager : Deletion confirmed
+    Manager -> DB : Record deletion completion
+    Manager --> Web : Deletion complete
+    Web --> User : Show completion
+end
+@enduml
+
+@startuml Load Balancer Platform - Data Plane
+actor "HTTP Client" as Client
+participant "External Ingress" as Ingress
+participant "Runtime Service" as Service
+participant "Load Balancer Instance" as LB
+participant "Backend Server" as Backend
+
+par Periodic backend health checks
+    loop Configured health-check interval
+        LB -> Backend : GET health-check URL
+        alt 2xx response
+            Backend --> LB : Probe succeeds
+            LB -> LB : Update health state\nusing success threshold
+        else Non-2xx response or timeout
+            Backend --> LB : Probe fails
+            LB -> LB : Mark unhealthy after\nfailure threshold
+        end
+    end
+else Proxy client requests
+    Client -> Ingress : External HTTP request
+    Ingress -> Service : Route to load balancer
+    Service -> LB : Forward to ready instance
+    alt Healthy backend available
+        LB -> LB : Select healthy backend (round robin)
+        LB -> Backend : Forward method, path,\nquery, headers, and body
+        alt Backend responds before timeout
+            Backend --> LB : Status, headers, and body
+            LB --> Service : Proxied response
+            Service --> Ingress : Proxied response
+            Ingress --> Client : Return backend response
+        else Backend unavailable or times out
+            Backend --> LB : Failure / timeout
+            LB -> LB : Record failure
+            LB --> Service : Gateway error
+            Service --> Ingress : Gateway error
+            Ingress --> Client : Return gateway error
+        end
+    else No healthy backend
+        LB --> Service : Gateway error
+        Service --> Ingress : Gateway error
+        Ingress --> Client : Return gateway error
+    end
+end
+@enduml
+
+@startuml Load Balancer Platform - Monitoring
+participant "Monitoring" as Monitor
+participant "Load Balancer Instance" as LB
+participant "Manager API" as Manager
+participant "Container Orchestration Platform" as Orchestrator
+participant "Workload Controller" as Controller
+database "Persistent Store" as DB
+
+loop Configured probe interval
+    Monitor -> LB : Direct GET /healthz and /readyz
+    Monitor -> LB : Collect backend health states
+    LB --> Monitor : Per-backend status and last probe result
+    alt Healthy response
+        LB --> Monitor : Alive and ready
+        Monitor -> Manager : Report healthy status
+        Manager -> DB : Record observed status
+    else Probe fails or is unhealthy
+        LB --> Monitor : Failure or no response
+        Monitor -> Monitor : Increment failure count
+        opt Failure threshold reached
+            Monitor -> Manager : Report unhealthy load balancer
+            Manager -> DB : Record degraded / failed state
+            Manager -> Orchestrator : Request unhealthy instance replacement
+            Orchestrator -> Controller : Reconcile workload
+            Controller -> LB : Replace unavailable instance
+        end
+    end
+end
+@enduml
