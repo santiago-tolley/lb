@@ -36,8 +36,10 @@ load balancers, a Monitoring component, and persistent storage.
   isolated project or namespace in which it may create and manage workloads.
 - A backend is identified by a URL with an `http` scheme.
 - The runtime must provide an ingress controller or equivalent to make each
-  load balancer's endpoint externally reachable. Hostname allocation and
-  external DNS configuration remain deployment-specific.
+  load balancer's endpoint externally reachable. For the demo, hostnames use
+  nip.io and encode the Ingress IP; this is a DNS convenience, not a production
+  DNS solution. Local-only deployments may use `localhost` hostnames or a
+  local hosts-file/DNS entry instead.
 
 ## 3. Users and primary workflows
 
@@ -136,8 +138,11 @@ global ordering across instances is not guaranteed.
 
 - Store load balancer identity, desired configuration, desired and observed
   states, runtime resource references, timestamps, and health history.
-- Enforce uniqueness of load balancer names within the applicable ownership
-  scope.
+- Use the proposed PostgreSQL schema in [DatabaseSchema.md](./DatabaseSchema.md)
+  as the source of truth for table structure, relationships, and migrations.
+- Enforce case-insensitive uniqueness of load balancer names among active
+  resources in the single demo tenant; a name becomes reusable when deletion
+  is requested.
 - Preserve desired state across Manager restarts.
 - Use schema migrations and backups appropriate to the selected database.
 
@@ -149,6 +154,9 @@ Each load balancer configuration must include:
 
 - Stable platform-generated ID.
 - User-provided name.
+- One or more uniquely named backends. Backend IDs are assigned by the
+  Manager and remain stable when the same logical backend is retained across
+  adjacent configuration generations.
 - One or more backend URLs, with an optional health-check URL per backend
   (defaults to that backend's URL).
 - Load-balancing algorithm; `round_robin` is the only MVP value.
@@ -206,17 +214,25 @@ Minimum lifecycle states:
   error.
 - `failed`: deployment or operation failed and service is not ready.
 - `deleting`: deletion is in progress.
+- `deleted`: terminal state after runtime resources have been removed; the
+  resource is retained only as a tombstone until the retention policy purges
+  it.
 
 The system must distinguish desired state from observed state and include the
 last error and update time when relevant.
 
 ## 6. Interface requirements
 
+Detailed request/response contracts and internal component boundaries are
+defined in [Interfaces.md](./Interfaces.md).
+
 ### 6.1 Manager API
 
-The API is versioned and uses a secure transport in production. Its
-representation format is specified in the technology choices. At minimum it
-provides:
+The API is versioned and uses HTTPS in deployment. It accepts short-lived
+JWT bearer tokens issued by a demo identity provider or an embedded demo
+login. JWT validation must verify the issuer, audience, signature, and
+expiry. Its representation format is specified in the technology choices.
+At minimum it provides:
 
 - `POST /api/v1/load-balancers` — create.
 - `GET /api/v1/load-balancers` — list.
@@ -226,9 +242,22 @@ provides:
 
 Responses must use consistent error objects containing a machine-readable code,
 a safe human-readable message, and field-level validation details where
-applicable. Authentication and authorization are required for control-plane
-operations. Resource responses must include the externally reachable endpoint
-when assigned and the ingress route's observed readiness.
+applicable. Authentication and authorization are required for all
+control-plane operations, including list and health-status reads. Resource
+responses must include the externally reachable endpoint when assigned and the
+ingress route's observed readiness.
+
+An authenticated principal is associated with a stable user ID and has one of
+two demo roles:
+
+- `viewer`: list and retrieve load balancers.
+- `admin`: create, update, delete, and retrieve load balancers.
+
+The platform operates as one logical demo tenant. Every load balancer has an
+`owner_id` set from the authenticated user's stable ID. An admin may manage
+any resource in the demo tenant. A viewer may only view resources. Ownership
+must be enforced server-side in authorization checks and every database query;
+UI visibility is not an authorization boundary.
 
 ### 6.2 Health endpoints
 
@@ -242,10 +271,26 @@ should not reveal configuration, credentials, or backend details.
 
 ## 7. Security and reliability requirements
 
-- Authenticate Manager API and web-interface users; authorize actions by
-  ownership or role.
+- Authenticate Manager API and web-interface users with short-lived JWT bearer
+  tokens issued for a demo identity provider or embedded demo login.
+- Validate JWT issuer, audience, signature, expiry, and required identity
+  claims. Reject missing or expired credentials consistently.
+- Require `admin` authorization for create, update, and delete operations.
+  Require `viewer` or `admin` authorization for read operations, and enforce
+  resource ownership for tenant records.
+- Use HTTPS for browser and API traffic, and configure CORS to allow only the
+  demo web-interface origin.
+- Treat a demo tenant as a security boundary: derive ownership from the
+  authenticated principal and never accept it as a client-controlled field.
+- Store the stable user ID, role, and load balancer `owner_id` in application
+  records. Do not expose other users' resources through list or detail APIs.
+- Use Kubernetes Secrets or an equivalent secure mechanism for database
+  credentials, JWT signing or verification material, and service credentials.
 - Store credentials and signing keys in a secret-management mechanism, never
   in plain-text logs or API error messages.
+- Do not store bearer tokens in URL query parameters or logs. Keep the UI free
+  of broad local-storage secret handling where secure HTTP-only session cookies
+  can be used.
 - Run load balancer containers with least privilege, non-root where supported,
   and only the network permissions they need.
 - Restrict orchestration permissions granted to the Manager to the resources
@@ -254,6 +299,20 @@ should not reveal configuration, credentials, or backend details.
   Manager control-plane operations through those routes.
 - Validate backend URLs and prevent configuration from targeting prohibited
   destinations according to an explicit network policy.
+- Treat nip.io only as a hostname-to-IP DNS convenience, never as an
+  authentication, authorization, or tenant-isolation mechanism. Do not put
+  secrets or sensitive internal names in nip.io hostnames; DNS queries may be
+  visible to external DNS operators and resolvers, and the service does not
+  proxy or protect traffic.
+- Do not set authentication cookies for the shared `.nip.io` parent domain.
+  Use host-only cookies and validate allowed request hosts against the
+  configured load-balancer hostname.
+- Apply backend URL and egress policy checks to the resolved destination as
+  well as the URL hostname. nip.io can resolve names to private or otherwise
+  sensitive IP addresses, so it must not be used to bypass SSRF protections.
+- Use a domain controlled by the platform operator and explicitly managed DNS
+  for production; nip.io availability and resolution are an external
+  dependency unsuitable as a production guarantee.
 - Apply resource limits and quotas to prevent unbounded container, CPU, and
   memory use.
 - Handle Manager restarts without losing desired state or duplicating
@@ -310,6 +369,9 @@ implementation must nonetheless:
    restores missing runtime resources.
 9. Backend timeout or total backend failure produces a documented gateway
    response, a recorded failure, and no secret leakage.
+10. An unauthenticated caller cannot access Manager operations. `viewer` users
+    can read resources, `admin` users can manage resources, and the server
+    prevents access to another user's records.
 
 ## 11. Out of scope for the MVP
 
@@ -335,14 +397,21 @@ implementation must nonetheless:
   probes load balancers directly and reports health to the Manager.
 - Every load balancer must be externally reachable through an ingress route
   that forwards traffic to its internal service.
+- Demo hostnames are generated as `<load-balancer-id>.<ingress-ip>.nip.io`
+  once the Ingress IP is known. The Manager stores the hostname and configures
+  it as the Ingress host; nip.io resolves it to that IP without requiring
+  platform-managed DNS records. For local-only deployments, use a
+  `localhost` hostname or a local hosts-file/DNS entry. Production DNS uses a
+  domain controlled by the operator.
 - Each load balancer actively health-checks its configured backends and sends
   traffic only to healthy backends.
+- Authentication uses short-lived JWT bearer tokens, with `viewer` and `admin`
+  roles. The demo has one logical tenant, and each load balancer is owned by
+  the user who created it. Ownership and role checks are enforced by the
+  Manager on every operation.
 
 ### Open decisions
 
-- What authentication and authorization model, ownership scope, and tenant
-  isolation should the platform provide?
-- How are public hostnames allocated, and how is external DNS configured?
 - What are the default replica count, resource limits, timeout limits, and
   configuration/history retention policy?
 - What default backend probe interval, timeout, and success/failure thresholds
@@ -363,9 +432,11 @@ same reason. `TBD` means no technology has been selected yet.
 | Backend language | Go | Manager, load balancer runtime, and Monitoring |
 | Container orchestration | Kubernetes | Runs and reconciles load balancer workloads |
 | External ingress | Kubernetes Ingress API; controller TBD | Routes external traffic to each load balancer service |
+| Demo hostname resolution | nip.io | Generated hostname embeds the Ingress IP; demo convenience only, not for production |
 | Control-plane API | REST-style HTTP API, JSON, HTTPS in production | Selected |
 | Persistent storage | PostgreSQL | Stores desired state, observed state, and health history |
 | Web interface | TBD | Framework and build tooling not selected |
+| Authentication | JWT bearer tokens; demo identity provider or embedded demo login | Short-lived tokens; issuer, audience, signature, and expiry validated |
 
 ## 14. UML diagrams
 
