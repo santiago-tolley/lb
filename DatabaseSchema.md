@@ -57,10 +57,14 @@ CREATE TABLE users (
     issuer          text NOT NULL,
     subject         text NOT NULL,
     role            text NOT NULL CHECK (role IN ('viewer', 'admin')),
+    password_hash   text,
+    password_algorithm text
+                        CHECK (password_algorithm IN ('argon2id')),
     is_active       boolean NOT NULL DEFAULT true,
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (issuer, subject)
+    UNIQUE (issuer, subject),
+    CHECK ((password_hash IS NULL) = (password_algorithm IS NULL))
 );
 
 CREATE TABLE load_balancers (
@@ -108,13 +112,19 @@ CREATE TABLE load_balancer_revisions (
     algorithm              text NOT NULL
                                CHECK (algorithm = 'round_robin'),
     listener_port          integer NOT NULL
-                               CHECK (listener_port BETWEEN 1 AND 65535),
-    replicas               integer NOT NULL CHECK (replicas > 0),
-    request_timeout_ms     integer NOT NULL CHECK (request_timeout_ms > 0),
-    health_interval_ms     integer NOT NULL CHECK (health_interval_ms > 0),
-    health_timeout_ms      integer NOT NULL CHECK (health_timeout_ms > 0),
-    unhealthy_threshold    integer NOT NULL CHECK (unhealthy_threshold > 0),
-    healthy_threshold      integer NOT NULL CHECK (healthy_threshold > 0),
+                               CHECK (listener_port BETWEEN 1024 AND 65535),
+    replicas               integer NOT NULL
+                               CHECK (replicas BETWEEN 1 AND 3),
+    request_timeout_ms     integer NOT NULL
+                               CHECK (request_timeout_ms BETWEEN 100 AND 30000),
+    health_interval_ms     integer NOT NULL
+                               CHECK (health_interval_ms BETWEEN 1000 AND 60000),
+    health_timeout_ms      integer NOT NULL
+                               CHECK (health_timeout_ms BETWEEN 100 AND 10000),
+    unhealthy_threshold    integer NOT NULL
+                               CHECK (unhealthy_threshold BETWEEN 1 AND 10),
+    healthy_threshold      integer NOT NULL
+                               CHECK (healthy_threshold BETWEEN 1 AND 10),
     changed_by             uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     created_at             timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (load_balancer_id, generation)
@@ -268,16 +278,18 @@ CREATE INDEX idempotency_keys_expiry_idx
 
 ### `users`
 
-Maps a validated identity-provider principal (`issuer`, `subject`) to a
-platform UUID, role, and active/disabled state. It contains no password or
-access-token material. The Manager resolves the principal and checks this
-record before authorizing an operation; role changes take effect without
-rewriting load-balancer ownership.
+Maps an embedded-login principal or future identity-provider principal
+(`issuer`, `subject`) to a platform UUID, role, and active/disabled state.
+For embedded demo accounts, `issuer` is fixed to `lb://embedded`, `subject`
+is the configured username, and `password_hash` contains an Argon2id hash.
+`password_algorithm` identifies the hash format. The table contains no
+plaintext password or access-token material.
 
-The identity provider owns login credentials. If the demo instead implements
-login inside the Manager, that choice requires a separate password-hash
-credential table and a reviewed password-hashing policy; plaintext passwords
-must never be added to `users`.
+The Manager resolves the principal and checks this record before authorizing
+an operation; role changes take effect without rewriting load-balancer
+ownership. Embedded accounts are provisioned from deployment configuration
+at startup or migration time. A plaintext account password must never be
+persisted.
 
 ### `load_balancers`
 
@@ -424,6 +436,22 @@ preserved for idempotent delete responses and operational retention.
 
 - PostgreSQL is reachable only by the Manager. Use a separate least-privilege
   database role for the Manager and a separate migration role if practical.
+- Use PostgreSQL 16 or 17 for the demo. The implementation baseline is
+  PostgreSQL 16; PostgreSQL 17 is also supported by the documented DDL.
+- Use `golang-migrate/migrate` with forward-only SQL migrations and a
+  `schema_migrations` table managed outside application runtime. The
+  Manager container may run migrations only under an explicit
+  `LB_RUN_MIGRATIONS=true` setting. Normal Manager replicas do not mutate
+  schema automatically.
+- Migration filenames use
+  `<major>_<description>.up.sql` and `.down.sql` for development. Applied
+  migrations are immutable. Rollback is local demo support only and must be
+  applied with the matching migration binary, never by editing applied SQL.
+- Configure a connection pool for the Manager with a maximum of 10 connections
+  per replica. The total database pool must stay below the PostgreSQL demo
+  limit of 50 connections.
+- Run SQL transactions at `READ COMMITTED`. Use row locks for create/update
+  conflicts and no application-level distributed lock for reconciliation.
 - Require authenticated database connections in deployed environments and
   protect backups with encryption and access controls.
 - Do not store JWTs, signing keys, backend credentials, request bodies, or
@@ -433,20 +461,15 @@ preserved for idempotent delete responses and operational retention.
 - Apply schema changes using forward migrations. Do not edit an applied
   migration; add a new migration for changes.
 - Retention durations for health reports, configuration revisions, and deleted
-  resource tombstones remain configurable operational policy. Null
+  resource tombstones use the demo policy in Specification.md. Null
   `latest_report_id` references before purging health reports; backend
   observations cascade with their report. Purge reports before deleting the
   revisions they reference. Remove expired idempotency rows before purging
   referenced user records.
-
-## 8. Open decisions
-
-- Select the identity provider and user-provisioning flow. The proposed schema
-  assumes the identity system owns credentials and the Manager stores local
-  user/role mappings.
-- Select a migration tool and supported PostgreSQL major version.
-- Set maximum request timeout, probe timing/threshold ranges, and replica
-  limits; the schema enforces positive values but leaves product-specific
-  ceilings to Manager validation.
-- Set retention and backup windows for health history, old revisions, and
-  deleted-resource tombstones.
+- Purge health reports older than 24 hours or above 10000 rows per load
+  balancer, whichever is reached first. Purge revisions above 20 generations
+  per load balancer only after no runtime resource or health report references
+  them. Purge deleted tombstones 24 hours after `deleted_at`.
+- A manual backup uses `pg_dump` and restores with `psql` or `pg_restore`.
+  Backups are local demo artifacts and must be encrypted or deleted when no
+  longer needed.

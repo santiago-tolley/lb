@@ -1,0 +1,24 @@
+Feature: Embedded login
+
+  Scenario: Login succeeds for an active admin
+    Given an embedded admin account is active
+    When the account submits its configured username and password
+    Then the login succeeds
+    And the response sets a Secure HttpOnly host-only session cookie
+    And the response includes a CSRF token
+
+  Scenario: Login rejects an invalid password generically
+    Given an embedded account exists
+    When the account submits an incorrect password
+    Then the API returns 401
+    And the response does not reveal whether the username exists
+
+  Scenario: Cookie state change requires CSRF
+    Given a user is authenticated with a session cookie
+    When the user submits a create request without X-CSRF-Token
+    Then the API returns 403
+
+  Scenario: Expired session is rejected
+    Given a JWT session is more than 30 minutes old
+    When the user retrieves a load balancer
+    Then the API returns 401

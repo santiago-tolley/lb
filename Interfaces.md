@@ -5,9 +5,9 @@
 
 This document defines the contracts between the platform components. It
 complements the behavior and security requirements in
-[Specification.md](./Specification.md). Values still marked as open in that
-specification (for example, health-check defaults and streaming limits) are
-intentionally not fixed here.
+[Specification.md](./Specification.md). The demo resource limits, timeout
+defaults, streaming limits, and retention policy are fixed in that
+specification.
 
 ## 1. Contract conventions
 
@@ -44,20 +44,70 @@ intentionally not fixed here.
 
 ### 3.1 Authentication and authorization
 
-- The web interface calls the Manager over HTTPS and sends an access token in
-  `Authorization: Bearer <token>`.
+- The React web application calls the same-origin Manager API through the
+  external Ingress. It does not access PostgreSQL or Kubernetes directly.
+- The web interface uses the embedded login endpoints. `POST
+  /api/v1/auth/login` accepts `username` and `password`, returns a generic
+  success response and sets an HttpOnly host-only JWT cookie. It also returns
+  or establishes a random CSRF token for state-changing browser requests.
+- `POST /api/v1/auth/logout` clears the JWT and CSRF cookies. `GET
+  /api/v1/auth/me` returns the active local user ID and role.
+- API clients may call Manager operations by sending `Authorization: Bearer
+  <token>`. Browser requests may use the JWT cookie instead.
 - The Manager validates the token, resolves its `issuer` and `subject` to an
   active local user record, and enforces that record's `viewer` or `admin`
   role on every request. It derives resource ownership from the resolved user;
   callers cannot set or override `owner_id`.
 - A viewer can list and retrieve only resources they own. An admin can list
   and manage any resource in the single demo tenant.
-- The browser must not put bearer tokens in URLs. If the web interface uses
-  cookies instead, cookies must be Secure, HttpOnly, and host-only, with
-  appropriate SameSite settings and CSRF protection for state-changing
-  requests.
+- Bearer tokens expire after 30 minutes. Embedded demo accounts are provisioned
+  by deployment configuration and stored with Argon2id password hashes.
+  Passwords are not retrievable or self-service reset in the MVP.
+- Cookie-authenticated state changes require `X-CSRF-Token`. Authentication
+  cookies are Secure, HttpOnly, host-only, and `SameSite=Strict`. The browser
+  must not put bearer tokens or passwords in URLs.
+- Failed logins are generic and rate limited. The login endpoint must not
+  disclose whether a username exists.
 - The API does not treat the request's `Host`, forwarded headers, or
   user-provided resource IDs as proof of identity.
+
+Example login request and successful response:
+
+```json
+{
+  "username": "admin",
+  "password": "configured-at-deployment"
+}
+```
+
+```json
+{
+  "user": {
+    "id": "2a9d66d5-a8aa-4d3c-a03b-a30d5d1a55ef",
+    "role": "admin",
+    "is_active": true
+  },
+  "csrf_token": "random-single-use-session-token",
+  "expires_in": 1800
+}
+```
+
+The password field is never logged or echoed. A successful login sets:
+
+```http
+Set-Cookie: lb_session=<jwt>; Max-Age=1800; Path=/; Secure; HttpOnly; SameSite=Strict
+Set-Cookie: lb_csrf=<csrf>; Max-Age=1800; Path=/; Secure; HttpOnly; SameSite=Strict
+```
+
+The CSRF double-submit value must match `X-CSRF-Token`. Bearer authentication
+does not require CSRF. Login, logout, and `/auth/me` use these standard
+responses:
+
+| Request | Success | Failure |
+|---|---|---|
+| `POST /auth/login` | `200`; user and CSRF token | `401` generic credentials error or `429` throttle |
+| `POST /auth/logout` | `204`; expired cookies | `401` if the session is absent or invalid |
+| `GET /auth/me` | `200`; local user and role | `401` if no valid session exists |
 
 ### 3.2 Resource representation
 
@@ -130,6 +180,52 @@ Each condition contains a stable `type`, machine-readable `reason`, safe
 human-readable `message`, boolean `status`, and `last_transition_time`.
 Responses do not expose credentials, raw backend probe errors, or another
 user's resources.
+
+Create and replace responses include a configuration snapshot in the detail
+representation:
+
+```json
+{
+  "id": "0a9b9e88-0830-4e51-98a9-bb283ae1803d",
+  "generation": 3,
+  "configuration": {
+    "name": "payments",
+    "algorithm": "round_robin",
+    "listener_port": 8080,
+    "replicas": 2,
+    "request_timeout_ms": 5000,
+    "health_check": {
+      "interval_ms": 10000,
+      "timeout_ms": 2000,
+      "unhealthy_threshold": 3,
+      "healthy_threshold": 2
+    },
+    "backends": [
+      {
+        "id": "4df4c4a0-4512-4c5c-90bd-937fd30e48ed",
+        "name": "payments-a",
+        "url": "http://payments-a.example.test:8080",
+        "health_check_url": "http://payments-a.example.test:8080/healthz"
+      }
+    ]
+  },
+  "desired_state": "present",
+  "observed_state": "pending"
+}
+```
+
+List response:
+
+```json
+{
+  "items": [],
+  "next_cursor": null,
+  "limit": 20
+}
+```
+
+The default list limit is 20 and the maximum is 100. `next_cursor` is opaque
+and must not be interpreted as a database offset or resource ID.
 
 ### 3.3 Operations and outcomes
 
@@ -250,6 +346,41 @@ pod-to-Manager administration API:
   accounts. Old artifacts are retained only as long as needed for rollout and
   rollback, then removed according to the retention policy.
 
+The Kubernetes ConfigMap contains a JSON or YAML artifact with this logical
+shape:
+
+```json
+{
+  "schema_version": 1,
+  "load_balancer_id": "0a9b9e88-0830-4e51-98a9-bb283ae1803d",
+  "generation": 3,
+  "name": "payments",
+  "algorithm": "round_robin",
+  "listener_port": 8080,
+  "replicas": 2,
+  "request_timeout_ms": 5000,
+  "health_check": {
+    "interval_ms": 10000,
+    "timeout_ms": 2000,
+    "unhealthy_threshold": 3,
+    "healthy_threshold": 2
+  },
+  "backends": [
+    {
+      "id": "4df4c4a0-4512-4c5c-90bd-937fd30e48ed",
+      "name": "payments-a",
+      "url": "http://payments-a.example.test:8080",
+      "health_check_url": "http://payments-a.example.test:8080/healthz"
+    }
+  ]
+}
+```
+
+The artifact name is `lb-<load-balancer-id>-config-<generation>`. The pod
+template mounts only the artifact for its generation. Kubernetes rejects a
+pod template update that does not reference a complete, schema-versioned
+artifact.
+
 ## 7. Monitoring to Kubernetes and load balancers
 
 ### 7.1 Instance discovery
@@ -306,6 +437,14 @@ Monitoring sends reports to
 not exposed through the public Ingress. Each report is authenticated as a
 service identity with permission to submit health observations only.
 
+Monitoring authenticates with its projected Kubernetes ServiceAccount token
+in `Authorization: Bearer <token>`. The Manager validates the token using the
+Kubernetes TokenReview API and requires the subject
+`system:serviceaccount:lb-demo:lb-monitoring`. Internal transport runs within
+the cluster network and a NetworkPolicy restricts this route to Monitoring,
+the Manager, and Kubernetes control-plane traffic. The projected token does
+not leave the cluster.
+
 ```json
 {
   "report_id": "b19e855d-51b9-493b-a2f4-62217eab1246",
@@ -361,14 +500,5 @@ persisting state and requesting remediation through Kubernetes reconciliation.
 - Backend URLs and resolved destinations are validated against the platform's
   network policy. Health-check endpoints do not create an exception to that
   policy.
-
-## 10. Explicitly deferred interface choices
-
-- Identity provider and JWT issuance implementation.
-- Internal service-to-service credential mechanism and whether internal
-  transport uses TLS or relies on cluster network identity/policies.
 - Kubernetes Ingress controller and the source of its externally reachable
   address.
-- Health-history retention limits.
-- Default probe timings, request timeout, streaming limits, and maximum body
-  sizes.
