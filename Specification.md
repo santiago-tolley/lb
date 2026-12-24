@@ -693,14 +693,18 @@ not assert only that an exception or request failed.
 
 ### 11.4 Traceability and quality gates
 
-The implementation must maintain a requirement-to-test traceability matrix,
-whether in a checked-in test report or a structured test registry. Each
-matrix row must identify the requirement or acceptance criterion, test level,
-test name/file, and pass/fail status.
+The checked-in [Gherkin test requirements matrix](./gherkin/requirements.md)
+defines stable `REQ-*` identifiers for system requirements verified by the
+scenarios. Each scenario must carry the matching requirement tags. The
+implementation must maintain an execution report or structured test registry
+that records each requirement or acceptance criterion, test level, test
+name/file, and pass/fail status. The requirements matrix is a traceability
+baseline, not evidence that tests have passed.
 
 Executable behavior scenarios are maintained under
 [gherkin/](./gherkin/). Gherkin scenarios cover the lifecycle, authorization,
-health recovery, and embedded-login behavior.
+embedded login, reconciliation fencing, data-plane behavior, SSRF controls,
+monitoring, web-interface behavior, and operational requirements.
 
 The test suite must run in two stages:
 
