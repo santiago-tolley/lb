@@ -7,3 +7,7 @@ Design and implementation specifications:
 - [PostgreSQL Database Schema](./DatabaseSchema.md)
 - [Deployment and Local Run](./Deployment.md)
 - [Gherkin scenarios](./gherkin/)
+
+GitHub Pages can publish documentation or a static UI preview. The complete
+interactive demo requires a backend and Kubernetes cluster; see
+[GitHub Pages suitability and the containerized local demo](./Deployment.md).

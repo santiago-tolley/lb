@@ -8,7 +8,65 @@ defined in [Specification.md](./Specification.md),
 [Interfaces.md](./Interfaces.md), and [DatabaseSchema.md](./DatabaseSchema.md).
 The setup is not a production deployment.
 
-## 1. Deployment topology
+## 1. GitHub Pages suitability
+
+GitHub Pages can host static files only. It is suitable for publishing this
+project's documentation or a static UI preview, but it cannot run the Manager,
+embedded login, PostgreSQL, Monitoring, Kubernetes reconciliation, or the
+load-balancer workloads. The interactive demo requires a separate running
+backend and Kubernetes cluster.
+
+The current UI authentication contract uses same-origin, host-only,
+`SameSite=Strict` cookies and CSRF protection. A GitHub Pages site calling an
+API on another host is cross-origin and cannot use that same-origin contract
+unchanged. Making it work would require a separately designed cross-origin
+authentication and CORS model; do not work around it by putting bearer tokens
+in browser storage or URLs. Therefore:
+
+- GitHub Pages may publish the Markdown documentation and a non-authenticated
+  static UI preview.
+- The authenticated interactive demo must be served from the same origin as
+  its Manager API, such as through ingress-nginx in a demo cluster.
+- Do not publish demo credentials, signing keys, database connection strings,
+  or environment-specific secrets in the Pages build or repository.
+
+## 2. Fully containerized local demo
+
+The local demo runs the platform components, database, Ingress controller,
+and load-balancer instances as containers. Use Kind to run Kubernetes nodes
+inside Docker containers; deploy PostgreSQL, Manager, Monitoring, React UI,
+ingress-nginx, and generated load balancers as Kubernetes workloads. This
+preserves the same Kubernetes reconciliation path as the demo deployment,
+unlike a Docker Compose-only setup that would need to mock Kubernetes.
+
+The intended developer entry points are:
+
+```bash
+./scripts/demo-up.sh
+./scripts/demo-status.sh
+./scripts/demo-down.sh
+```
+
+`demo-up.sh` must check Docker, Kind, kubectl, Helm, and required resources;
+create or reuse the `lb-demo` Kind cluster; build all images; load those
+images into Kind; create local secrets from an ignored environment file or
+interactive input; install ingress-nginx; apply PostgreSQL and platform
+manifests; run schema migrations; and wait for readiness. It must not print
+secret values. The script must be idempotent and report actionable errors.
+
+`demo-status.sh` reports the local cluster, platform pod readiness, and UI
+URL. `demo-down.sh` removes the Kind cluster created for the demo and its
+resources. It must clearly warn before deleting persistent PostgreSQL data and
+must not remove unrelated Kind clusters.
+
+The local demo configuration lives in an ignored `.env.local` file. A checked
+in `.env.example` may contain variable names and safe placeholders only. The
+local service endpoint should be `http://localhost` or
+`http://localhost:8080` according to the Ingress port mapping. For hostnames
+that need to resolve to the local Ingress, use `/etc/hosts` entries or a local
+wildcard DNS setup; nip.io is optional and not required for local operation.
+
+## 3. Deployment topology
 
 ```text
 Browser -> React UI -> ingress-nginx
@@ -28,7 +86,7 @@ created in `lb-demo` for the MVP. PostgreSQL, the Manager, and Monitoring are
 installed once per demo environment. Each load balancer has a Deployment,
 ClusterIP Service, Ingress, and generation-specific ConfigMap.
 
-## 2. Kubernetes prerequisites
+## 4. Kubernetes prerequisites
 
 - Kubernetes 1.30 or later.
 - `kubectl`, `kind`, and `helm` for the local setup.
@@ -42,7 +100,7 @@ For a local cluster, use `localhost`, `/etc/hosts`, or nip.io. nip.io only
 resolves hostnames to the cluster Ingress address; it is not used for
 authentication or TLS identity.
 
-## 3. Local Kind cluster
+## 5. Local Kind cluster
 
 Create the cluster:
 
@@ -78,7 +136,7 @@ kubectl -n ingress-nginx port-forward service/ingress-nginx-controller \
 When port forwarding is used, the demo UI and API use local hostnames that
 resolve to `127.0.0.1`.
 
-## 4. Secrets and configuration
+## 6. Secrets and configuration
 
 Create a Kubernetes Secret:
 
@@ -116,7 +174,7 @@ The embedded demo accounts are provisioned as:
 The user ID, issuer, subject, role, Argon2id hash, and active state are stored
 in PostgreSQL. Password values come only from the Kubernetes Secret.
 
-## 5. PostgreSQL
+## 7. PostgreSQL
 
 For local development, deploy PostgreSQL 16 as one StatefulSet or one local
 container. The Manager requires a private TCP connection, a migration role,
@@ -151,7 +209,7 @@ gunzip -c lb-demo.sql.gz |
   kubectl -n lb-demo exec -i postgres-0 -- psql -U lb_manager lb
 ```
 
-## 6. Workload resources
+## 8. Workload resources
 
 The Manager reconciles these Kubernetes resources:
 
@@ -180,7 +238,7 @@ The manager and Monitoring components use the limits documented in
 Specification.md. The Manager and Monitoring Deployments may run two replicas
 locally.
 
-## 7. RBAC and network policy
+## 9. RBAC and network policy
 
 The Manager ServiceAccount receives permission only for Deployments,
 Services, Ingresses, ConfigMaps, and Pod reads in `lb-demo`.
@@ -203,7 +261,7 @@ NetworkPolicy boundaries:
   policy.
 - The React UI and Manager are served through the public Ingress.
 
-## 8. Build and local run
+## 10. Build and local run
 
 Build and run components locally only after their implementation commands
 exist:
@@ -247,7 +305,7 @@ kind load docker-image lb-manager:local lb-runtime:local \
   lb-monitoring:local lb-web:local --name lb-demo
 ```
 
-## 9. Deployment sequence
+## 11. Deployment sequence
 
 1. Create the namespace and secrets.
 2. Deploy PostgreSQL and wait for readiness.
@@ -263,7 +321,7 @@ No Manager, Monitoring, or load-balancer pod may become ready while its
 configuration, database connection, signing key, or required RBAC dependency
 is unavailable.
 
-## 10. Shutdown and cleanup
+## 12. Shutdown and cleanup
 
 Delete the demo namespace to remove all platform and load-balancer resources:
 
