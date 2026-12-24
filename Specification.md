@@ -188,10 +188,24 @@ The demo uses the following fixed configuration limits:
 | Maximum response body | 10 MiB | fixed for the MVP |
 
 The Manager materializes omitted defaults before persisting a revision. Requests
-with bodies larger than 10 MiB must be rejected as `413 Request Entity Too
-Large`; response bodies larger than 10 MiB must be terminated with a gateway
-error and must not be buffered in memory. No partial response may be treated
-as successful after a timeout or size-limit failure.
+with a declared `Content-Length` larger than 10 MiB must be rejected as `413
+Request Entity Too Large` before contacting a backend. For chunked or
+otherwise unknown-length requests, the runtime counts bytes while streaming;
+if the limit is crossed it terminates the upstream request and returns 413
+when the client response has not started. If a response has already started,
+it closes both connections and the client must treat the result as failed.
+The backend may have received a partial request, so the runtime must not retry
+it automatically.
+
+For a response with a declared `Content-Length` larger than 10 MiB, the
+runtime returns `502 Bad Gateway` before forwarding response headers. For
+chunked or otherwise unknown-length responses, it streams up to the limit and
+then closes the upstream and client connections. Since headers or body bytes
+may already have been sent, it cannot replace the response with a gateway
+error; clients must treat an incomplete response as failed. The runtime must
+not buffer an unbounded body or report a truncated transfer as successful.
+This is a data-plane body limit. Manager API JSON bodies have a separate
+1 MiB limit and return 413 before request decoding.
 
 Configuration validation must reject duplicate names in scope, invalid URLs,
 unsupported schemes, invalid ports, empty backend lists, and unsupported
@@ -212,6 +226,10 @@ applying any changes.
   recovered backend rejoins after meeting the success threshold.
 - If no backend is healthy, return the documented gateway error and expose the
   condition in load balancer status.
+- Return `503 Service Unavailable` when no backend is healthy, `502 Bad
+  Gateway` for a connection or protocol failure, `504 Gateway Timeout` when
+  the request deadline expires, and `413 Request Entity Too Large` for an
+  oversized client request.
 
 The backend probe timeout must be less than or equal to the probe interval.
 The runtime probes one backend at a time, and probe requests do not count
@@ -226,14 +244,21 @@ toward the backend routing request timeout.
   except for documented proxy-generated headers.
 - Use the configured timeout and return a gateway timeout if the backend does
   not respond in time.
-- If no backend is healthy or a selected backend fails, return a gateway error
-  and log the failure without exposing internal details to the client.
+- If no backend is healthy or a selected backend fails, return the status
+  defined in Section 5.2 and log the failure without exposing internal details
+  to the client.
 - Support streamed request/response bodies within the MVP's documented size
   and timeout limits; buffering behavior and limits must be explicit.
 
 Request and response bodies are streamed, but each direction is limited to
 10 MiB. The Manager and load balancer do not support WebSocket upgrades or
 unbounded chunked-body buffering.
+
+The request timeout is a wall-clock deadline from the beginning of upstream
+request processing through completion of the response body. It includes body
+streaming and response transfer. The ingress controller must permit the same
+30-second maximum and must not buffer request or response bodies beyond the
+runtime's configured limits.
 
 ### 5.4 Lifecycle and status
 
@@ -274,7 +299,7 @@ flow.
 The embedded login implementation must provide:
 
 - `POST /api/v1/auth/login` — authenticate a configured demo account.
-- `POST /api/v1/auth/logout` — revoke the browser session and clear the cookie.
+- `POST /api/v1/auth/logout` — clear the browser session cookies.
 - `GET /api/v1/auth/me` — return the stable user ID, role, and active status.
 
 Login requests contain `username` and `password`. The Manager maps the username
@@ -299,9 +324,10 @@ failed login attempts to five attempts per username per minute and return
 `429 Too Many Requests` when the limit is exceeded.
 
 The login cookie has a maximum age of 30 minutes and is not refreshed
-automatically. Logout must invalidate or stop accepting the browser cookie;
-server-side JWT revocation is not required for the MVP, but a logout is
-effective for the browser session immediately.
+automatically. Logout clears the browser cookies and ends that browser's
+session. It does not revoke a copied JWT: bearer tokens remain valid until
+their 30-minute expiry. The UI must not claim that logout revokes tokens held
+by other clients.
 
 At minimum it provides:
 
@@ -351,12 +377,17 @@ should not reveal configuration, credentials, or backend details.
 - Provision embedded demo accounts through Kubernetes Secrets or deployment
   configuration. The demo must not contain a hardcoded default password.
 - Issue JWTs with a 30-minute lifetime and a stable `iss`, configured `aud`,
-  stable subject claim, local user ID, and role. The role used for
+  stable subject claim, local user ID, unique `jti`, and role. The role used for
   authorization must be resolved from the local database, not trusted solely
   from the token role claim.
-- Protect cookie-authenticated state changes with CSRF tokens and reject
-  cross-site requests. Do not set authentication cookies on a shared parent
-  domain.
+- Protect cookie-authenticated state changes with a signed double-submit CSRF
+  token. The JWT cookie is HttpOnly; the separate CSRF cookie is Secure,
+  SameSite=Strict, host-only, and readable by the UI so it can send
+  `X-CSRF-Token`. Format the cookie as `<nonce>.<mac>`, where `mac` is
+  HMAC-SHA-256 using a separate CSRF signing key over the JWT `jti`, a
+  separator, and the nonce. Compare the header with the cookie, verify the
+  MAC, and reject invalid or cross-site requests. Do not set authentication
+  cookies on a shared parent domain.
 - Require `admin` authorization for create, update, and delete operations.
   Require `viewer` or `admin` authorization for read operations, and enforce
   resource ownership for tenant records.
@@ -392,6 +423,16 @@ should not reveal configuration, credentials, or backend details.
 - Apply backend URL and egress policy checks to the resolved destination as
   well as the URL hostname. nip.io can resolve names to private or otherwise
   sensitive IP addresses, so it must not be used to bypass SSRF protections.
+- Allow only HTTP backend destinations whose resolved address is either
+  globally routable or explicitly allowlisted by the operator. Reject
+  loopback, private, link-local, multicast, unspecified, reserved, IPv4-mapped
+  IPv6, cluster service/pod, and cloud metadata addresses unless the exact
+  destination is explicitly allowlisted for the demo. Resolve and validate
+  all A/AAAA answers at connection time, pin the validated address for that
+  connection, and repeat validation on every new connection. Do not follow
+  backend or health-check redirects. Network egress policy must enforce the
+  same destination allowlist; standard Kubernetes NetworkPolicy alone cannot
+  express arbitrary DNS-name rules.
 - Use a domain controlled by the platform operator and explicitly managed DNS
   for production; nip.io availability and resolution are an external
   dependency unsuitable as a production guarantee.
@@ -418,8 +459,8 @@ The platform must provide:
 
 ## 9. Non-functional requirements
 
-Specific service-level objectives must be agreed before production launch. The
-implementation must nonetheless:
+This demo has no production availability guarantee. The implementation must
+nonetheless:
 
 - Avoid a single failed load balancer instance taking down other load balancers.
 - Support horizontal scaling of the Manager and Monitoring components without
@@ -432,7 +473,10 @@ implementation must nonetheless:
 ### 9.1 Demo resource limits
 
 The following limits apply to the demo deployment and are intentionally
-bounded; they are not production capacity guarantees:
+bounded; they are not production capacity guarantees. Twenty load balancers
+with three replicas each require 60 load-balancer pods, 6 CPU and 7.5 GiB of
+memory requests, and up to 12 CPU and 15 GiB of memory limits, before platform
+workloads and Kubernetes node overhead.
 
 | Component | Resource/request limit | Operational limit |
 |---|---|---|
@@ -441,15 +485,19 @@ bounded; they are not production capacity guarantees:
 | Manager | 100m CPU request, 500m limit; 128Mi memory request, 256Mi limit | 1-2 replicas |
 | Monitoring | 100m CPU request, 500m limit; 128Mi memory request, 256Mi limit | 1-2 replicas |
 | PostgreSQL | 250m CPU, 256Mi memory request; 1 CPU, 512Mi limit | One demo instance |
-| API request | 10 MiB maximum body | 30-second maximum request timeout |
+| Manager API JSON request | 1 MiB maximum body | 30-second maximum request timeout |
 | API list | 20 resources per page | Maximum 100 resources per page |
 | Idempotency key | 24-hour replay window | Maximum 24 hours |
 
-The implementation may return `429 Too Many Requests` or `422
-Unprocessable Entity` when a platform limit is exceeded. The response must
-identify the limit in a safe, machine-readable validation detail. Kubernetes
-namespaces and quotas must enforce a maximum of 20 active load balancers and
-stop the platform before node-level resource exhaustion.
+The Manager rejects creation or scaling that would exceed the 20-resource or
+60-replica platform ceiling with `422 Unprocessable Entity`, including a
+machine-readable limit detail. A Kubernetes ResourceQuota independently caps
+aggregate workload requests and limits, including 6 CPU/7.5 GiB requested and
+12 CPU/15 GiB limited for load-balancer pods at the platform maximum. The
+local smoke profile uses a smaller quota of five active resources with one
+replica each. If available cluster capacity is insufficient, the resource
+remains pending/degraded with an actionable condition; it must not be reported
+ready.
 
 ### 9.2 Demo timeouts and operational limits
 
@@ -697,22 +745,17 @@ gate evidence.
   probes load balancers directly and reports health to the Manager.
 - Every load balancer must be externally reachable through an ingress route
   that forwards traffic to its internal service.
-- Demo hostnames are generated as `<load-balancer-id>.<ingress-ip>.nip.io`
-  once the Ingress IP is known. The Manager stores the hostname and configures
-  it as the Ingress host; nip.io resolves it to that IP without requiring
-  platform-managed DNS records. For local-only deployments, use a
-  `localhost` hostname or a local hosts-file/DNS entry. Production DNS uses a
-  domain controlled by the operator.
+- The operator configures the public address and base domain; the Manager does
+  not require the Ingress controller to publish an external status address.
+  When nip.io is selected, the hostname is
+  `<load-balancer-id>.<public-ip>.nip.io`. Local Kind uses an explicit
+  loopback address and wildcard local DNS, not one shared `localhost` host.
 - Each load balancer actively health-checks its configured backends and sends
   traffic only to healthy backends.
 - Authentication uses short-lived JWT bearer tokens, with `viewer` and `admin`
   roles and an embedded login implementation. The demo has one logical tenant,
   and each load balancer is owned by the user who created it. Ownership and
   role checks are enforced by the Manager on every operation.
-
-### Open decisions
-
-- What service-level objectives are required for production?
 
 ## 14. Technologies used
 
@@ -726,12 +769,13 @@ same reason. `TBD` means no technology has been selected yet.
 |---|---|---|
 | Backend language | Go | Manager, load balancer runtime, and Monitoring |
 | Container orchestration | Kubernetes | Runs and reconciles load balancer workloads |
-| External ingress | Kubernetes Ingress API with ingress-nginx | Routes external traffic to each load balancer service |
-| Demo hostname resolution | nip.io | Generated hostname embeds the Ingress IP; demo convenience only, not for production |
+| External ingress | Kubernetes Ingress API with F5 NGINX Ingress Controller | NGINX Open Source; maintained controller; standard Ingress resources |
+| Demo hostname resolution | Operator-configured base domain; nip.io optional | Manager uses explicit public address/domain; local Kind uses wildcard local DNS |
 | Control-plane API | REST-style HTTP API, JSON, HTTPS in production | Selected |
 | Persistent storage | PostgreSQL | Stores desired state, observed state, and health history |
 | Web interface | React + TypeScript + Vite | React Router for navigation and TanStack Query for Manager API state |
-| Authentication | Embedded demo login issuing short-lived JWTs | Argon2id passwords, HttpOnly host-only cookies, Bearer-token support, CSRF protection |
+| Authentication | Embedded demo login issuing short-lived JWTs | Argon2id passwords, HttpOnly JWT cookie, readable signed CSRF cookie, Bearer-token support |
+| Gherkin runner | Godog | Go-native Gherkin runner for integration and functional scenarios |
 
 ## 15. UML diagrams
 

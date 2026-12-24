@@ -10,7 +10,7 @@ component "Manager API\n(Control Plane)" as Manager
 database "Persistent Store" as DB
 component "Monitoring" as Monitor
 component "Container Orchestration Platform" as Orchestrator
-component "External Ingress" as Ingress
+component "F5 NGINX Ingress Controller" as Ingress
 component "Runtime Service" as Service
 component "Load Balancer Instance(s)\n(Data Plane)" as LB
 component "Backend Server(s)\n(external targets)" as Backend
@@ -19,6 +19,7 @@ User --> Web : manages configuration
 Web --> Manager : versioned control API
 Manager --> DB : desired config,\nobserved state
 Manager --> Orchestrator : create / update /\ndelete workloads
+Manager --> Orchestrator : acquire and renew\nleader Lease
 Orchestrator --> Service : provisions
 Orchestrator --> Ingress : provisions external route
 Orchestrator --> LB : deploys and\nreconciles instances
@@ -58,8 +59,10 @@ alt Invalid request
     Web --> User : Show field errors
 else Create or update
     Manager -> DB : Save desired configuration
-    Manager -> Orchestrator : Ensure workload, service,\nand ingress route
-    Orchestrator -> Controller : Reconcile desired resources
+    Manager --> Web : 202 Accepted
+    Manager -> DB : Leader reloads latest generation
+    Manager -> Orchestrator : Leader reconciles with generation\nand Lease epoch preconditions
+    Orchestrator -> Controller : Apply only if resourceVersion\nand generation are current
     Controller -> LB : Create or update instances
     Controller -> Ingress : Create or update route
     LB --> Controller : Readiness result
@@ -71,7 +74,7 @@ else Create or update
     Web --> User : Show progress and endpoint
 else Delete
     Manager -> DB : Mark resource deleting
-    Manager -> Orchestrator : Delete ingress, service,\nand workload
+    Manager -> Orchestrator : Leader deletes ingress, service,\nand workload with preconditions
     Orchestrator -> Controller : Reconcile deletion
     Controller -> Ingress : Remove route
     Controller -> LB : Terminate instances gracefully

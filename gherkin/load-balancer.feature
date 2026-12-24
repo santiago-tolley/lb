@@ -36,6 +36,71 @@ Feature: Load balancer lifecycle
     Then the backend rejoins round-robin routing
     And the load-balancer state can return to "ready"
 
+  Scenario: Round robin distributes requests within one instance
+    Given one load-balancer instance has two healthy backends
+    When the instance receives four sequential requests
+    Then each backend receives two requests
+
+  Scenario: Manager restart restores desired state
+    Given a load balancer has desired generation 4
+    When the Manager restarts
+    Then the Manager reconciles generation 4
+    And it does not create duplicate Kubernetes resources
+
+  Scenario: Stale reconcile cannot roll back a newer generation
+    Given generation 5 is the current desired generation
+    And a reconcile work item for generation 4 is delayed
+    When the leader processes the delayed work item
+    Then the generation 4 write is rejected
+    And Kubernetes remains at generation 5 or advances beyond it
+    And the database observed generation is not reduced
+
+  Scenario: New Manager leader fences the previous leader
+    Given Manager replica A held the leader Lease at epoch 7
+    When replica B acquires the Lease at epoch 8
+    And replica A attempts to reconcile generation 6
+    Then its stale Lease epoch cannot overwrite the resources reconciled by B
+
+  Scenario: Idempotent create returns the original resource
+    Given an admin created "payments" with idempotency key "request-1"
+    When the admin repeats the same request with the same key
+    Then the API returns the original resource ID
+    And no second load-balancer resource is created
+
+  Scenario: Manager rejects a request body above its API limit
+    Given an admin is authenticated
+    When the admin sends a Manager API JSON body larger than 1 MiB
+    Then the API returns 413
+    And the request is rejected before JSON decoding
+
+  Scenario: Proxy rejects a declared oversized client request
+    Given a load balancer is ready
+    When a client sends a request with Content-Length greater than 10 MiB
+    Then the load balancer returns 413 before contacting a backend
+
+  Scenario: Proxy rejects a declared oversized backend response
+    Given a selected backend returns Content-Length greater than 10 MiB
+    When the load balancer receives the backend headers
+    Then it returns 502 without forwarding the backend response headers
+
+  Scenario: Proxy terminates an oversized chunked response
+    Given a backend begins a chunked response with no Content-Length
+    When the response exceeds 10 MiB
+    Then the load balancer closes the upstream and client connections
+    And the client can detect that the response is incomplete
+
+  Scenario: Backend destination cannot reach cloud metadata
+    Given an admin configures a backend hostname resolving to a metadata address
+    When the load balancer validates the address before connecting
+    Then the destination is rejected
+    And no request reaches the metadata address
+
+  Scenario: Platform replica quota is enforced
+    Given the deployment has reached its configured replica quota
+    When an admin scales a load balancer beyond the quota
+    Then the API returns 422 with a limit detail
+    And the resource is not reported ready with fewer replicas than desired
+
   Scenario: Invalid update leaves current configuration running
     Given a load balancer exists
     And its current generation is 2

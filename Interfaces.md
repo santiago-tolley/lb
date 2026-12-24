@@ -32,7 +32,7 @@ specification.
 |---|---|---|---|
 | Web interface | Manager | HTTPS REST/JSON | User control-plane operations |
 | Manager | PostgreSQL | Private database connection | Durable desired state and observations |
-| Manager | Kubernetes API | Kubernetes API using scoped service-account RBAC | Reconcile workloads, Services, and Ingresses |
+| Manager | Kubernetes API | Namespaced service-account RBAC, Lease election, and TokenReview | Reconcile resources and authenticate Monitoring |
 | Manager | Load balancer pods | Versioned configuration artifact via Kubernetes | Deliver desired runtime configuration |
 | Monitoring | Kubernetes API | Read-only Kubernetes API access | Discover and identify each running instance |
 | Monitoring | Load balancer pods | Internal HTTP probes and status endpoint | Observe process, readiness, and backend health |
@@ -96,18 +96,27 @@ The password field is never logged or echoed. A successful login sets:
 
 ```http
 Set-Cookie: lb_session=<jwt>; Max-Age=1800; Path=/; Secure; HttpOnly; SameSite=Strict
-Set-Cookie: lb_csrf=<csrf>; Max-Age=1800; Path=/; Secure; HttpOnly; SameSite=Strict
+Set-Cookie: lb_csrf=<signed-csrf>; Max-Age=1800; Path=/; Secure; SameSite=Strict
 ```
 
-The CSRF double-submit value must match `X-CSRF-Token`. Bearer authentication
-does not require CSRF. Login, logout, and `/auth/me` use these standard
-responses:
+The `lb_csrf` cookie is intentionally readable by same-origin UI code and
+must not be HttpOnly. It contains `<nonce>.<mac>`, where `mac` is
+HMAC-SHA-256 using a separate CSRF signing key over the JWT `jti`, a
+separator, and the nonce. On every cookie-authenticated state change, the
+Manager checks that the header matches the cookie and validates the MAC.
+Because the cookie survives a page reload, the UI can read it again without
+storing it in web storage. Bearer authentication does not require CSRF.
+Login, logout, and `/auth/me` use these standard responses:
 
 | Request | Success | Failure |
 |---|---|---|
 | `POST /auth/login` | `200`; user and CSRF token | `401` generic credentials error or `429` throttle |
-| `POST /auth/logout` | `204`; expired cookies | `401` if the session is absent or invalid |
+| `POST /auth/logout` | `204`; expired cookies | `403` if a cookie-authenticated request has an invalid CSRF token |
 | `GET /auth/me` | `200`; local user and role | `401` if no valid session exists |
+
+Logout clears the browser cookies but does not revoke a copied JWT. A copied
+bearer token remains valid until expiry; server-side token revocation is not
+part of this demo contract.
 
 ### 3.2 Resource representation
 
@@ -229,6 +238,10 @@ and must not be interpreted as a database offset or resource ID.
 
 ### 3.3 Operations and outcomes
 
+Manager API JSON request bodies are limited to 1 MiB. The Manager rejects a
+larger declared body with `413` before decoding; it also enforces the limit
+while reading chunked bodies.
+
 | Request | Required role | Success response |
 |---|---|---|
 | `POST /api/v1/load-balancers` | `admin` | `202 Accepted`; body contains the resource, `Location` points to its detail URL |
@@ -272,10 +285,15 @@ All API errors use one envelope:
 ```
 
 Use HTTP status codes consistently: `400` malformed input, `401`
-unauthenticated, `403` forbidden action, `404` missing or inaccessible
-resource, `409` name/idempotency conflict, `412` stale generation, `422`
-semantically invalid configuration, and `5xx` unexpected server failures.
-Messages must not include secrets, stack traces, or sensitive backend details.
+unauthenticated, `403` forbidden action or invalid CSRF token, `404` missing
+or inaccessible resource, `409` name/idempotency conflict, `412` stale
+generation, `413` request body too large, `422` semantically invalid
+configuration or platform quota, `429` rate limit exceeded, `502` invalid or
+oversized upstream response, `504` upstream deadline exceeded, and `5xx`
+unexpected server failures. Messages must not include secrets, stack traces,
+or sensitive backend details. If a streamed response exceeds its limit after
+bytes have been sent, the server closes the connection; it cannot replace the
+partial response with a 502.
 
 ## 4. Manager to PostgreSQL
 
@@ -304,7 +322,39 @@ network API exposed to other components.
 ## 5. Manager to Kubernetes
 
 - The Manager uses the Kubernetes API with a service account restricted by
-  RBAC to the platform namespace and resource kinds it manages.
+  RBAC to the platform namespace and resource kinds it manages. Manager
+  replicas use Kubernetes Lease-based leader election; only the active leader
+  performs reconciliation. API request handling and transactional desired-state
+  writes remain available on every replica.
+- The active leader increments the Lease `leaseTransitions` fencing epoch on
+  takeover. Every reconcile work item reloads the current desired generation
+  from PostgreSQL before acting. Managed Kubernetes objects carry both
+  `lb.santiago.dev/desired-generation` and
+  `lb.santiago.dev/controller-epoch` annotations.
+- Every update uses a Kubernetes `resourceVersion` precondition. The leader
+  rereads the object and refuses to write if the object's desired generation
+  or controller epoch is newer than the work item. On an update conflict, it
+  rereads the database and Kubernetes object and repeats the stale-work
+  checks; it never retries a stale manifest unchanged. Updates use a
+  GET/Update cycle with the fetched `resourceVersion`, not an unconditional
+  patch that can overwrite a newer generation. Creates that conflict with an
+  existing object also reread and apply these checks.
+- Observed-state writes are conditional on the resource still having the
+  generation being reconciled, for example
+  `UPDATE ... WHERE desired_generation = $generation`. A stale reconcile may
+  not advance `observed_generation`, clear a newer condition, or report an
+  older generation as ready.
+- Manager leader election uses a Lease named `lb-manager-leader` in the
+  platform namespace. RBAC permits get/create/update/patch of that Lease.
+  Database locks still serialize API mutations; they are not used as the
+  reconciliation leader lock.
+- Election defaults are a 15-second Lease duration, 10-second renewal deadline,
+  and 2-second retry period. A leader that loses the Lease cancels its
+  reconciliation context and stops issuing Kubernetes writes.
+- Only the elected Manager leader applies Kubernetes mutations. All
+  replicas may serve API requests and commit desired state. A follower that
+  receives a request relies on the shared database; the leader's reconciler
+  discovers committed changes by watch or bounded polling.
 - For each platform load balancer, reconciliation manages a Deployment, an
   internal ClusterIP Service, versioned configuration artifacts, and an
   Ingress. Resource names are deterministic from the platform load-balancer ID;
@@ -315,9 +365,18 @@ network API exposed to other components.
   Ingress status through the Kubernetes API. Kubernetes readiness is not
   inferred from the load balancer's public endpoint.
 - In demo mode, the Ingress host is derived from the configured Ingress
-  address as `<load-balancer-id>.<ingress-ip>.nip.io`. Until an address is
-  available, the resource remains pending and has no public endpoint.
-  Local-only deployments may configure a localhost or local DNS hostname.
+  address as `<load-balancer-id>.<ingress-ip>.nip.io` only when the operator
+  explicitly selects nip.io. The Manager must not depend on
+  `status.loadBalancer.ingress` being populated. The operator configures
+  `LB_PUBLIC_ADDRESS` and `LB_PUBLIC_BASE_DOMAIN`; the Manager computes the
+  host and endpoint from these settings. For local Kind, use a local wildcard
+  DNS mapping such as `*.lb.localhost` to loopback or explicitly configured
+  nip.io with address `127.0.0.1`. A single `localhost` host is not sufficient
+  to distinguish multiple load balancers.
+- Kubernetes Ingress exposes HTTP on port 80 (HTTPS is not terminated by the
+  MVP unless the operator supplies TLS). The configured `listener_port` is
+  the load-balancer container and Service target port, not the public Ingress
+  port. The Ingress backend points to that Service target port.
 - The Manager alone owns creation and deletion of these resources. Monitoring
   can list/watch only the pod metadata needed for discovery and cannot mutate
   workloads.
@@ -429,6 +488,10 @@ Monitoring owns the instance-probe interval and failure threshold. Backend
 probe intervals and thresholds are part of the load balancer configuration.
 Missing or malformed responses count as probe failures; Monitoring applies
 the configured threshold before reporting a health transition.
+Only the Monitoring leader probes and reports. The second replica is a
+standby elected using the `lb-monitoring-leader` Lease, preventing duplicate
+probe traffic and health reports. When a pod cannot be reached, Monitoring
+still sends an `unreachable` report for its pod UID and observed generation.
 
 ## 8. Monitoring to Manager health reports
 
@@ -444,6 +507,15 @@ Kubernetes TokenReview API and requires the subject
 the cluster network and a NetworkPolicy restricts this route to Monitoring,
 the Manager, and Kubernetes control-plane traffic. The projected token does
 not leave the cluster.
+
+Monitoring's projected ServiceAccount token uses the audience
+`lb-manager-internal` and a 10-minute lifetime. The Manager submits a
+TokenReview with that audience and requires the exact configured subject.
+The Manager's ServiceAccount requires the cluster-scoped
+`authentication.k8s.io` `tokenreviews` `create` permission to call TokenReview;
+it does not need permission to list or read TokenReview objects. This
+additional cluster-scoped permission is limited to token validation and must
+be documented in the deployment RBAC.
 
 ```json
 {
@@ -480,8 +552,9 @@ persisting state and requesting remediation through Kubernetes reconciliation.
 ## 9. Ingress, load balancer, and backend data plane
 
 - The Ingress routes only the configured hostname and listener port to the
-  load balancer's ClusterIP Service. The Service distributes requests among
-  ready pods.
+  load balancer's ClusterIP Service target port. Public Ingress traffic uses
+  port 80; the configured listener port is internal to the Service. The
+  Service distributes requests among ready pods.
 - The load balancer accepts requests only for its configured host. The
   Ingress overwrites or removes client-supplied forwarded headers; the load
   balancer trusts those headers only from the configured Ingress.
@@ -493,12 +566,15 @@ persisting state and requesting remediation through Kubernetes reconciliation.
   per-instance round robin. It streams request/response data subject to the
   size and timeout limits defined by the main specification.
 - The load balancer returns the backend response, or a documented gateway
-  error if there is no healthy backend or a request fails. It does not expose
-  internal failure details to the client.
+  error if there is no healthy backend or a request fails: 503 when no backend
+  is healthy, 502 for connection/protocol failures, and 504 for request
+  deadline expiration. It does not expose internal failure details to the
+  client. Oversized-body behavior is defined in Specification.md, including
+  the fact that a streamed response can only be terminated after bytes have
+  already reached the client.
 - Active backend probes are HTTP `GET` requests to the configured health-check
   URL. A `2xx` response is success; non-`2xx` and timeouts are failure.
 - Backend URLs and resolved destinations are validated against the platform's
   network policy. Health-check endpoints do not create an exception to that
-  policy.
-- Kubernetes Ingress controller and the source of its externally reachable
-  address.
+  policy. The load balancer resolves and validates addresses for each new
+  connection, pins the selected address for the dial, and blocks redirects.

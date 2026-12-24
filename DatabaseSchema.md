@@ -64,7 +64,8 @@ CREATE TABLE users (
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
     UNIQUE (issuer, subject),
-    CHECK ((password_hash IS NULL) = (password_algorithm IS NULL))
+    CHECK ((password_hash IS NULL) = (password_algorithm IS NULL)),
+    CHECK ((issuer = 'lb://embedded') = (password_hash IS NOT NULL))
 );
 
 CREATE TABLE load_balancers (
@@ -127,7 +128,8 @@ CREATE TABLE load_balancer_revisions (
                                CHECK (healthy_threshold BETWEEN 1 AND 10),
     changed_by             uuid NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     created_at             timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (load_balancer_id, generation)
+    PRIMARY KEY (load_balancer_id, generation),
+    CHECK (health_timeout_ms <= health_interval_ms)
 );
 
 ALTER TABLE load_balancers
@@ -177,6 +179,8 @@ CREATE TABLE runtime_resources (
     namespace              text NOT NULL,
     resource_name          text NOT NULL,
     resource_uid           text,
+    controller_epoch       bigint NOT NULL DEFAULT 0
+                               CHECK (controller_epoch >= 0),
     observed_at            timestamptz NOT NULL,
     PRIMARY KEY (load_balancer_id, resource_kind),
     FOREIGN KEY (load_balancer_id, generation)
@@ -336,9 +340,11 @@ backend errors do not belong here.
 Stores the Manager's current Kubernetes references for each load balancer:
 Deployment, Service, Ingress, and active configuration ConfigMap. Names are
 deterministic, but namespace, resource name, UID when available, and last
-observed generation are persisted so reconciliation can verify ownership and
-state. The Manager removes these rows only after Kubernetes confirms deletion;
-temporary older ConfigMaps used during rollout are cleaned up by generation.
+observed generation and controller epoch are persisted so reconciliation can
+verify ownership and state. A successful write records its generation and
+Lease `leaseTransitions` epoch. The Manager removes these rows only after
+Kubernetes confirms deletion; temporary older ConfigMaps used during rollout
+are cleaned up by generation.
 
 ### `health_reports`, `backend_health_observations`, and `load_balancer_instances`
 
@@ -444,14 +450,16 @@ preserved for idempotent delete responses and operational retention.
   `LB_RUN_MIGRATIONS=true` setting. Normal Manager replicas do not mutate
   schema automatically.
 - Migration filenames use
-  `<major>_<description>.up.sql` and `.down.sql` for development. Applied
+  `<version>_<description>.up.sql` and `.down.sql`. Applied
   migrations are immutable. Rollback is local demo support only and must be
   applied with the matching migration binary, never by editing applied SQL.
 - Configure a connection pool for the Manager with a maximum of 10 connections
   per replica. The total database pool must stay below the PostgreSQL demo
   limit of 50 connections.
 - Run SQL transactions at `READ COMMITTED`. Use row locks for create/update
-  conflicts and no application-level distributed lock for reconciliation.
+conflicts. Reconciliation leadership and fencing are provided by the
+Kubernetes Lease and generation/resourceVersion preconditions defined in
+Interfaces.md; do not add an unrelated database reconciliation lock.
 - Require authenticated database connections in deployed environments and
   protect backups with encryption and access controls.
 - Do not store JWTs, signing keys, backend credentials, request bodies, or

@@ -18,7 +18,20 @@ Feature: Embedded login
     When the user submits a create request without X-CSRF-Token
     Then the API returns 403
 
+  Scenario: CSRF token remains available after page reload
+    Given a user is authenticated with a session cookie
+    And the readable signed CSRF cookie is present
+    When the user reloads the web interface
+    Then the interface reads the CSRF cookie
+    And the next state-changing request includes X-CSRF-Token
+
   Scenario: Expired session is rejected
     Given a JWT session is more than 30 minutes old
     When the user retrieves a load balancer
     Then the API returns 401
+
+  Scenario: Logout clears browser cookies but does not revoke copied token
+    Given a valid bearer token was copied before logout
+    When the user logs out from the browser
+    Then the browser session cookies are cleared
+    And the copied bearer token remains valid only until its expiry
